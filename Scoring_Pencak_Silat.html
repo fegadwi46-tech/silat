@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sistem Digital Scoring Pencak Silat</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;padding:10px}
+main,header,nav{max-width:900px;margin:0 auto}
+h1{font-size:18px;color:#fbbf24;margin:4px 0}
+h2{font-size:15px;color:#fbbf24}
+#status{font-size:12px;color:#94a3b8}
+nav{display:flex;gap:6px;overflow-x:auto;padding:8px 0}
+button{background:#1e293b;color:#fff;border:1px solid #334155;border-radius:10px;padding:10px 12px;font-weight:700;cursor:pointer;touch-action:manipulation;white-space:nowrap}
+button:active{transform:scale(.96)}
+input{background:#0f172a;color:#fff;border:1px solid #334155;border-radius:8px;padding:9px;width:100%}
+.card{background:#0f172a;border:1px solid #1e293b;border-radius:14px;padding:12px;margin:10px 0}
+.grid{display:grid;gap:8px;grid-template-columns:repeat(2,1fr)}
+.blue{background:#1d4ed8}.red{background:#be123c}
+.big button{width:100%;padding:34px 6px;font-size:18px;margin-bottom:8px}
+.col button{width:100%;margin-bottom:6px}
+.score{font-size:72px;font-weight:900;text-align:center;border-radius:14px;padding:10px}
+.clock{font-size:60px;font-weight:900;text-align:center;font-variant-numeric:tabular-nums}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{border:1px solid #334155;padding:5px;text-align:left}
+.hidden{display:none}
+.warn{color:#fca5a5;font-size:12px}
+@media print{body{background:#fff;color:#000}nav,header,button{display:none}.card{border:0;background:#fff}h2{color:#000}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Sistem Digital Scoring Pencak Silat</h1>
+  <div id="status"></div>
+</header>
+<nav id="main-nav"></nav>
+<main id="view"></main>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// ===== 1. ISI DI SINI agar perangkat berbeda tersambung =====
+// Salin dari Firebase Console > Project settings > Your apps
+const FIREBASE_CONFIG = {
+  apiKey: "",
+  authDomain: "",
+  databaseURL: "",   // wajib
+  projectId: "",
+  appId: ""
+};
+// ===== 2. Aturan nilai (sesuaikan dengan peraturan pertandingan) =====
+const POIN = { Pukulan: 1, Tendangan: 2 };
+const JATUHAN = 3;
+const SANKSI = { "Binaan": 0, "Teguran 1": -1, "Teguran 2": -2, "Peringatan 1": -5, "Peringatan 2": -10 };
+const JENDELA_MS = 2000;   // minimal 2 juri menekan dalam selang ini
+const DURASI = 120;        // detik per babak
+const BABAK = 3;
+
+const qs = new URLSearchParams(location.search);
+const ROLES = { home:"Home", admin:"Data Partai", juri:"Juri", timer:"Operator", dewan:"Dewan", monitor:"Monitor", bracket:"Bagan", laporan:"Laporan" };
+const ROOM = (qs.get('room') || 'gelanggang-1').replace(/[^\w-]/g,'');
+const locked = qs.get('role') in ROLES && qs.get('role') !== 'home' ? qs.get('role') : null;
+let role = locked || 'home';
+let judge = [1,2,3].includes(+qs.get('juri')) ? +qs.get('juri') : 1;
+let state = {}, offset = 0, online = false, db = null;
+const KEY = 'silat:' + ROOM;
+
+// ---------- Penyimpanan: Firebase, atau lokal bila belum diisi ----------
+function readLocal(){ try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch(e){ return state; } }
+function setPath(path, val){
+  if (db) return db.ref('matches/'+ROOM+'/'+path).set(val).catch(e => alert('Gagal menyimpan: '+e.message));
+  const s = readLocal(), p = path.split('/'); let o = s;
+  p.slice(0,-1).forEach(k => o = o[k] = o[k] || {});
+  if (val === null) delete o[p.at(-1)]; else o[p.at(-1)] = val;
+  state = s;
+  try { localStorage.setItem(KEY, JSON.stringify(s)); } catch(e){}
+  render();
+}
+const now = () => Date.now() + offset;
+function addEvent(ev){
+  const id = now().toString(36) + Math.random().toString(36).slice(2,7);
+  ev.babak = timer().babak;
+  ev.t = db ? firebase.database.ServerValue.TIMESTAMP : now();
+  setPath('events/'+id, ev);
+  if (navigator.vibrate) navigator.vibrate(40);
+}
+function initCloudSync(){
+  if (FIREBASE_CONFIG.databaseURL && window.firebase){
+    firebase.initializeApp(FIREBASE_CONFIG);
+    db = firebase.database();
+    db.ref('.info/serverTimeOffset').on('value', s => offset = s.val() || 0);
+    db.ref('.info/connected').on('value', s => { online = !!s.val(); showStatus(); });
+    db.ref('matches/'+ROOM).on('value', s => { state = s.val() || {}; render(); },
+      e => alert('Akses database ditolak: '+e.message));
+  } else {
+    state = readLocal();
+    addEventListener('storage', e => { if (e.key === KEY){ state = readLocal(); render(); } });
+  }
+  showStatus();
+}
+function showStatus(){
+  document.getElementById('status').textContent = ROOM + ' · ' + (db ? (online ? '🟢 Tersambung' : '🔴 Terputus') :
+    '🟠 MODE LOKAL: hanya antar tab di browser yang sama') + (locked ? ' · Panel terkunci' : '');
+}
+
+// ---------- Hitung nilai ----------
+const events = () => Object.entries(state.events || {}).map(([id,e]) => ({id,...e})).sort((a,b) => a.t-b.t);
+function hasil(){
+  const list = events(), used = new Set(), sah = [];
+  list.forEach((a,i) => {
+    if (a.jenis !== 'juri' || used.has(a.id)) return;
+    const grup = [a];
+    list.slice(i+1).forEach(b => {
+      if (b.jenis === 'juri' && !used.has(b.id) && b.sudut === a.sudut && b.nama === a.nama &&
+          b.babak === a.babak && b.t - a.t <= JENDELA_MS && !grup.some(g => g.juri === b.juri)) grup.push(b);
+    });
+    if (grup.length >= 2){ grup.forEach(g => used.add(g.id)); sah.push({...a, ket: 'Juri '+grup.map(g=>g.juri).join(',')}); }
+  });
+  list.filter(e => e.jenis === 'dewan').forEach(e => sah.push({...e, ket:'Dewan'}));
+  sah.sort((a,b) => a.t-b.t);
+  const skor = { biru:0, merah:0 };
+  sah.forEach(e => skor[e.sudut] += e.nilai);
+  return { sah, skor };
+}
+
+// ---------- Timer ----------
+function timer(){
+  const t = { babak:1, sisa:DURASI, jalan:false, akhir:0, ...state.timer };
+  if (t.jalan){ t.sisa = Math.max(0, Math.ceil((t.akhir - now())/1000)); }
+  return t;
+}
+const mmss = s => String(Math.floor(s/60)).padStart(2,'0') + ':' + String(s%60).padStart(2,'0');
+function timerCmd(c){
+  const t = timer();
+  if (c === 'mulai' && t.sisa > 0) setPath('timer', {babak:t.babak, sisa:t.sisa, jalan:true, akhir:now()+t.sisa*1000});
+  if (c === 'jeda') setPath('timer', {babak:t.babak, sisa:t.sisa, jalan:false});
+  if (c === 'ulang') setPath('timer', {babak:t.babak, sisa:DURASI, jalan:false});
+  if (c === 'lanjut') setPath('timer', {babak:Math.min(BABAK,t.babak+1), sisa:DURASI, jalan:false});
+}
+
+// ---------- Tampilan ----------
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#'+c.charCodeAt(0)+';');
+const info = () => ({ biru:'Pesilat Biru', merah:'Pesilat Merah', kontingenBiru:'', kontingenMerah:'', kelas:'', partai:'1', ...state.info });
+const btn = (label, js, cls='') => `<button class="${cls}" onclick="${js}">${label}</button>`;
+const names = () => { const i = info(); return `<div class="card">Partai ${esc(i.partai)} ${esc(i.kelas)}<div class="grid">
+  <b style="color:#60a5fa">${esc(i.biru)} ${esc(i.kontingenBiru)}</b><b style="color:#fb7185;text-align:right">${esc(i.merah)} ${esc(i.kontingenMerah)}</b></div></div>`; };
+const scores = () => { const s = hasil().skor; return `<div class="grid"><div class="score blue">${s.biru}</div><div class="score red">${s.merah}</div></div>`; };
+const clock = () => `<div class="card"><div style="text-align:center">Babak ${timer().babak} / ${BABAK}</div><div class="clock" id="clock">${mmss(timer().sisa)}</div></div>`;
+const logTable = () => { const r = hasil().sah; return `<table><tr><th>Babak</th><th>Sudut</th><th>Kejadian</th><th>Nilai</th><th>Sumber</th></tr>${
+  r.map(e => `<tr><td>${e.babak}</td><td>${e.sudut}</td><td>${esc(e.nama)}</td><td>${e.nilai}</td><td>${e.ket}</td></tr>`).join('')}</table>`; };
+
+const VIEWS = {
+  home: () => names() + `<div class="card"><h2>Bagikan Link Khusus Perangkat</h2>
+    <div class="grid">${[1,2,3].map(n => btn('📋 Link Juri '+n, `copyRoleLink('juri',${n})`)).join('')}
+    ${['timer','dewan','monitor','admin','bracket','laporan'].map(r => btn('📋 Link '+ROLES[r], `copyRoleLink('${r}')`)).join('')}</div>
+    <p><input id="link-box" readonly placeholder="Link akan muncul di sini"></p><div id="link-msg" class="warn"></div></div>`,
+  admin: () => { const i = info(); const f = (k,l) => `<label>${l}<input id="f-${k}" value="${esc(i[k])}"></label>`;
+    return `<div class="card"><h2>Data Partai</h2>${f('partai','No. Partai')}${f('kelas','Kelas')}${f('biru','Nama Sudut Biru')}
+      ${f('kontingenBiru','Kontingen Biru')}${f('merah','Nama Sudut Merah')}${f('kontingenMerah','Kontingen Merah')}
+      <p>${btn('💾 Simpan','saveInfo()')} ${btn('🗑 Mulai partai baru (hapus nilai)','resetMatch()','red')}</p></div>`; },
+  juri: () => `<h2>Juri ${judge}</h2>` + (locked ? '' : [1,2,3].map(n => btn('Juri '+n, `judge=${n};render()`)).join(' ')) + names() +
+    `<div class="grid big">${['biru','merah'].map(s => `<div>${Object.keys(POIN).map(p =>
+      btn(`${p}<br>+${POIN[p]}`, `hit('${s}','${p}')`, s==='biru'?'blue':'red')).join('')}</div>`).join('')}</div>`,
+  timer: () => names() + clock() + `<div class="grid">${btn('▶ Mulai',"timerCmd('mulai')")}${btn('⏸ Jeda',"timerCmd('jeda')")}
+    ${btn('↺ Ulang waktu',"timerCmd('ulang')")}${btn('⏭ Babak berikutnya',"timerCmd('lanjut')")}</div>`,
+  dewan: () => names() + scores() + `<div class="grid col">${['biru','merah'].map(s => { const c = s==='biru'?'blue':'red'; return `<div>
+    ${btn('Jatuhan +'+JATUHAN, `pen('${s}','Jatuhan',${JATUHAN})`, c)}
+    ${Object.entries(SANKSI).map(([n,v]) => btn(`${n} (${v})`, `pen('${s}','${n}',${v})`, c)).join('')}
+    ${btn('Diskualifikasi', `confirm('Diskualifikasi sudut ${s}?')&&pen('${s}','Diskualifikasi',0)`, c)}</div>`; }).join('')}</div>
+    ${btn('↩ Batalkan keputusan Dewan terakhir','undo()')}<div class="card">${logTable()}</div>`,
+  monitor: () => names() + clock() + scores(),
+  bracket: () => { const b = state.bagan || {}; const f = (k,l) => `<input id="b-${k}" placeholder="${l}" value="${esc(b[k])}">`;
+    return `<div class="card"><h2>Bagan 4 Besar</h2><b>Semifinal 1</b>${f('a','Pesilat A')}${f('b','Pesilat B')}
+    <b>Semifinal 2</b>${f('c','Pesilat C')}${f('d','Pesilat D')}<b>Final</b>${f('f1','Pemenang SF 1')}${f('f2','Pemenang SF 2')}
+    <b>Juara</b>${f('juara','Juara')}<p>${btn('💾 Simpan bagan','saveBagan()')}</p></div>`; },
+  laporan: () => { const s = hasil().skor; return `<h2>Laporan Pertandingan</h2>` + names() +
+    `<div class="card"><p>Skor akhir: Biru ${s.biru} - Merah ${s.merah}</p>${logTable()}</div>${btn('🖨 Cetak / Simpan PDF','print()')}`; }
+};
+
+function render(){
+  // jangan hapus isian yang sedang diketik
+  if (document.activeElement?.tagName === 'INPUT' && ['admin','bracket'].includes(role)) return;
+  const link = document.getElementById('link-box')?.value;
+  document.getElementById('view').innerHTML = VIEWS[role]();
+  if (link && document.getElementById('link-box')) document.getElementById('link-box').value = link;
+}
+function switchRole(r){
+  if (locked && r !== locked) return;
+  role = r; document.activeElement?.blur(); render();
+}
+const hit = (sudut,nama) => addEvent({jenis:'juri', juri:judge, sudut, nama, nilai:POIN[nama]});
+const pen = (sudut,nama,nilai) => addEvent({jenis:'dewan', sudut, nama, nilai});
+function undo(){ const l = events().filter(e => e.jenis==='dewan').at(-1); if (l) setPath('events/'+l.id, null); }
+const collect = (prefix, keys) => Object.fromEntries(keys.map(k => [k, document.getElementById(prefix+k).value.trim()]));
+function saveInfo(){ setPath('info', collect('f-', ['partai','kelas','biru','kontingenBiru','merah','kontingenMerah'])); alert('Tersimpan'); }
+function saveBagan(){ setPath('bagan', collect('b-', ['a','b','c','d','f1','f2','juara'])); alert('Tersimpan'); }
+function resetMatch(){ if (confirm('Hapus semua nilai dan waktu? Cetak laporan dulu bila perlu.')){ setPath('events', null); setPath('timer', null); } }
+
+async function copyRoleLink(r, n){
+  const url = new URL(location.href);
+  url.search = '';
+  url.searchParams.set('role', r);
+  url.searchParams.set('room', ROOM);
+  if (n) url.searchParams.set('juri', n);
+  const box = document.getElementById('link-box'), msg = document.getElementById('link-msg');
+  box.value = url.href; box.select();
+  let ok = false;
+  try { await navigator.clipboard.writeText(url.href); ok = true; }
+  catch(e){ try { ok = document.execCommand('copy'); } catch(x){} }
+  msg.textContent = (ok ? 'Link disalin. ' : 'Salin manual dari kotak di atas. ') +
+    (url.protocol === 'file:' ? 'Perhatian: file belum di-hosting, link ini tidak bisa dibuka di perangkat lain.' :
+     !db ? 'Perhatian: Firebase belum diisi, nilai tidak tersinkron antar perangkat.' : '');
+}
+
+if (!locked) document.getElementById('main-nav').innerHTML = Object.entries(ROLES).map(([k,v]) => btn(v, `switchRole('${k}')`)).join('');
+initCloudSync();
+render();
+setInterval(() => { const c = document.getElementById('clock'); if (c) c.textContent = mmss(timer().sisa); }, 250);
+</script>
+</body>
+</html>
